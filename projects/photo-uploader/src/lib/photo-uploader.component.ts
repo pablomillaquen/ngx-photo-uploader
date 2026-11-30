@@ -13,6 +13,7 @@ import {
 } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { ControlValueAccessor, NgControl } from '@angular/forms';
+import { COMPRESSION_WORKER_SOURCE } from './compression.worker';
 
 /**
  * Context of a custom `#placeholder` template projected into the empty drop zone.
@@ -64,6 +65,8 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   @Input() quality = 0.9;
   /** Maximum number of images compressed simultaneously (values below 1 are treated as 1). */
   @Input() compressionConcurrency = 3;
+  /** Run the heavy re-encoding in a Web Worker (falls back to the main thread when unavailable). */
+  @Input() enableWorker = true;
 
   @Input() height = '200px';
   @Input() thumbnailSize = 100;
@@ -122,6 +125,15 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   announcement = '';
   private destroyed = false;
 
+  private compressionWorker?: Worker;
+  private workerBlobUrl?: string;
+  private workerBroken = false;
+  private workerMsgId = 0;
+  private workerPending = new Map<
+    number,
+    { file: File; resolve: (f: File) => void; reject: (e: unknown) => void }
+  >();
+
   onChange: (value: File[]) => void = () => {};
   onTouched: () => void = () => {};
 
@@ -163,6 +175,7 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.terminateWorker();
     this.clearTouchTimer();
     this.thumbnails.forEach((url) => URL.revokeObjectURL(url));
     this.closeCamera();
@@ -1059,56 +1072,161 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     return result;
   }
 
-  private compressImage(file: File): Promise<File> {
+  private async compressImage(file: File): Promise<File> {
     const mime = file.type;
     if (!/^image\/(jpeg|png|webp)$/.test(mime)) {
-      return Promise.resolve(file);
+      return file;
     }
 
-    const orientationPromise =
-      mime === 'image/jpeg' ? this.readExifOrientation(file) : Promise.resolve(1);
+    const orientation = mime === 'image/jpeg' ? await this.readExifOrientation(file) : 1;
 
-    return orientationPromise.then((orientation) =>
-      new Promise((resolve) => {
-        const url = URL.createObjectURL(file);
-        const image = new Image();
-        image.onload = () => {
-          URL.revokeObjectURL(url);
-          const width = image.naturalWidth;
-          const height = image.naturalHeight;
-          const maxWidth = this.maxWidth ?? width;
-          const maxHeight = this.maxHeight ?? height;
-          const scale = Math.min(1, maxWidth / width, maxHeight / height);
-          if (scale >= 1 && orientation <= 1) {
-            resolve(file);
-            return;
-          }
-          const outW = Math.max(1, Math.round(width * scale));
-          const outH = Math.max(1, Math.round(height * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = outW;
-          canvas.height = outH;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(file);
-            return;
-          }
-          ctx.drawImage(image, 0, 0, outW, outH);
-          canvas.toBlob((blob) => {
-            if (!blob) {
-              resolve(file);
-              return;
-            }
-            resolve(new File([blob], file.name, { type: mime }));
-          }, mime, this.quality);
-        };
-        image.onerror = () => {
-          URL.revokeObjectURL(url);
+    if (this.enableWorker) {
+      try {
+        return await this.compressInWorker(file, orientation);
+      } catch {
+        // Worker unavailable (CSP, unsupported APIs or decode error):
+        // compression still happens on the main thread below.
+      }
+    }
+    return this.compressImageOnMainThread(file, orientation);
+  }
+
+  // ---------- Web Worker (re-encoding off the main thread) ----------
+
+  /** Off-main-thread path: decode + scale + encode inside the Web Worker. */
+  private compressInWorker(file: File, orientation: number): Promise<File> {
+    const worker = this.ensureCompressionWorker();
+    if (!worker) {
+      return Promise.reject(new Error('Compression worker unavailable'));
+    }
+    return new Promise<File>((resolve, reject) => {
+      const id = ++this.workerMsgId;
+      this.workerPending.set(id, { file, resolve, reject });
+      worker.postMessage({
+        id,
+        blob: file,
+        maxWidth: this.maxWidth,
+        maxHeight: this.maxHeight,
+        quality: this.quality,
+        mime: file.type,
+        orientation
+      });
+    });
+  }
+
+  /** Lazily creates the single worker instance of this component. */
+  private ensureCompressionWorker(): Worker | null {
+    if (this.workerBroken) {
+      return null;
+    }
+    if (this.compressionWorker) {
+      return this.compressionWorker;
+    }
+    if (
+      typeof Worker === 'undefined' ||
+      typeof OffscreenCanvas === 'undefined' ||
+      typeof createImageBitmap === 'undefined'
+    ) {
+      return null;
+    }
+    try {
+      const url = URL.createObjectURL(
+        new Blob([COMPRESSION_WORKER_SOURCE], { type: 'text/javascript' })
+      );
+      const worker = new Worker(url);
+      worker.onmessage = (event: MessageEvent) => this.handleWorkerMessage(event);
+      worker.onerror = () => this.handleWorkerFailure();
+      this.workerBlobUrl = url;
+      this.compressionWorker = worker;
+      return worker;
+    } catch {
+      // CSP blocking blob: workers — fall back permanently to the main thread.
+      this.workerBroken = true;
+      return null;
+    }
+  }
+
+  private handleWorkerMessage(event: MessageEvent): void {
+    const data = event.data as { id: number; keep?: boolean; blob?: Blob; error?: string };
+    const pending = this.workerPending.get(data.id);
+    if (!pending) {
+      return;
+    }
+    this.workerPending.delete(data.id);
+    if (data.blob) {
+      pending.resolve(
+        new File([data.blob], pending.file.name, { type: data.blob.type || pending.file.type })
+      );
+    } else if (data.keep) {
+      pending.resolve(pending.file);
+    } else {
+      pending.reject(new Error(data.error ?? 'Worker compression failed'));
+    }
+  }
+
+  /** The worker itself broke (e.g. CSP ran it but killed it): fail all in-flight requests. */
+  private handleWorkerFailure(): void {
+    this.workerBroken = true;
+    const pending = [...this.workerPending.values()];
+    this.terminateWorker();
+    pending.forEach((entry) => entry.reject(new Error('Compression worker failed')));
+  }
+
+  private terminateWorker(): void {
+    if (this.compressionWorker) {
+      this.compressionWorker.terminate();
+      this.compressionWorker = undefined;
+    }
+    if (this.workerBlobUrl) {
+      URL.revokeObjectURL(this.workerBlobUrl);
+      this.workerBlobUrl = undefined;
+    }
+    this.workerPending.clear();
+  }
+
+  // ---------- Main-thread path (fallback / enableWorker = false) ----------
+
+  private compressImageOnMainThread(file: File, orientation: number): Promise<File> {
+    const mime = file.type;
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(url);
+        const width = image.naturalWidth;
+        const height = image.naturalHeight;
+        const maxWidth = this.maxWidth ?? width;
+        const maxHeight = this.maxHeight ?? height;
+        const scale = Math.min(1, maxWidth / width, maxHeight / height);
+        if (scale >= 1 && orientation <= 1) {
           resolve(file);
-        };
-        image.src = url;
-      })
-    );
+          return;
+        }
+        const outW = Math.max(1, Math.round(width * scale));
+        const outH = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(image, 0, 0, outW, outH);
+        canvas.toBlob((blob) => {
+          if (!blob) {
+            resolve(file);
+            return;
+          }
+          resolve(new File([blob], file.name, { type: mime }));
+        }, mime, this.quality);
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(file);
+      };
+      image.src = url;
+    });
   }
 
   private async readExifOrientation(file: File): Promise<number> {

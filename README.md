@@ -20,6 +20,7 @@
 - **HEIC/HEIF support** (iPhone photos) — converted to JPEG, decoder lazy-loaded
 - Image compression (`maxWidth`, `maxHeight`, `quality`)
 - Concurrent image compression with a configurable limit (`compressionConcurrency`, default 3)
+- Web Worker re-encoding — the UI never freezes with large batches (automatic main-thread fallback)
 - EXIF orientation correction (rotated phone photos display correctly)
 - Reorder thumbnails — drag & drop on desktop, long-press on touch
 - Responsive thumbnail grid — fluid, square thumbnails that adapt to any screen size
@@ -89,6 +90,7 @@ The control value is always `File[]`, ready for `FormData`, REST APIs, or multip
 | `maxHeight`     | `number` | *unlimited*        | Max height in px (keeps aspect ratio) |
 | `quality`       | `number` | `0.9`              | JPEG/WebP compression quality (0-1) |
 | `compressionConcurrency` | `number` | `3` | Max images compressed simultaneously (min 1) |
+| `enableWorker` | `boolean` | `true` | Compress in a Web Worker (main-thread fallback otherwise) |
 | `height`        | `string` | `200px`            | Container height            |
 | `thumbnailSize` | `number` | `100`              | Thumbnail size (px)         |
 | `gap`           | `number` | `10`               | Space between thumbnails (px) |
@@ -158,6 +160,15 @@ Set `maxWidth` and/or `maxHeight` to automatically scale down images **before** 
 - Images already within the limits are left untouched (no re-encoding).
 - Compression also applies to camera captures and pasted images.
 - Images are compressed **concurrently**: at most `compressionConcurrency` tasks run in parallel (default `3`) while the original batch order is always preserved. Set it to `1` for fully sequential processing.
+
+## Web Worker
+
+The heavy re-encoding (decode → resize → encode) runs inside a **Web Worker**, so the UI thread stays responsive even when uploading large batches of big photos:
+
+- The worker source is inlined in the bundle — no extra assets and no bundler configuration are needed in the consuming app
+- Automatic **fallback to the main thread** whenever Workers are unavailable (CSP without `worker-src blob:`, SSR, unsupported browsers) — compression never fails because of it, it just runs where it always did
+- Disable it explicitly with `[enableWorker]="false"`
+- The worker is created lazily (only when a batch is actually compressed) and terminated together with the component
 
 ## EXIF orientation
 
@@ -346,6 +357,7 @@ npm test        # runs the unit tests (requires Chrome/Chromium)
 - ✅ `maxFiles` counter ("3/5") with auto-eviction of the oldest photos
 - ✅ HEIC/HEIF support (iPhone photos) — converted to JPEG, decoder lazy-loaded
 - ✅ Concurrent image compression with a concurrency limit (`compressionConcurrency`)
+- ✅ Web Worker for heavy re-encoding (non-blocking UI)
 
 **1. Mobile support — highest priority** (an operator using an app from a phone with fingers only)
 
@@ -368,7 +380,6 @@ _Complete — all visual items shipped._
 
 **4. Processing & API**
 
-- Web Worker for heavy re-encoding (non-blocking UI)
 - Per-image metadata output (`{ file, original, dimension, compressionRatio, error }`) and granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
 - Per-format quality settings (`jpgQuality`, `pngCompression`) instead of a single `quality`
 - Cancellable processing (`AbortController`) with per-thumbnail error state and retry

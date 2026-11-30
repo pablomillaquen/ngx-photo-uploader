@@ -646,6 +646,87 @@ describe('PhotoUploaderComponent', () => {
     });
   });
 
+  describe('Web Worker', () => {
+    it('compresses through a lazily created worker by default', async () => {
+      component.maxWidth = 50;
+      expect((component as any).compressionWorker).toBeFalsy();
+
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(400);
+
+      expect(component.selectedPhotos.length).toBe(1);
+      expect((component as any).compressionWorker).toBeTruthy();
+      const url = URL.createObjectURL(component.selectedPhotos[0]);
+      const dims = await imageDims(url);
+      URL.revokeObjectURL(url);
+      expect(dims.width).toBe(50);
+      expect(dims.height).toBeLessThanOrEqual(38);
+      expect(onChangeSpy).toHaveBeenCalled();
+    });
+
+    it('never creates a worker when enableWorker is false', async () => {
+      component.enableWorker = false;
+      component.maxWidth = 50;
+      const mainSpy = spyOn(component as any, 'compressImageOnMainThread').and.callThrough();
+
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(400);
+
+      expect(mainSpy).toHaveBeenCalled();
+      expect((component as any).compressionWorker).toBeFalsy();
+      expect(component.selectedPhotos.length).toBe(1);
+      const url = URL.createObjectURL(component.selectedPhotos[0]);
+      const dims = await imageDims(url);
+      URL.revokeObjectURL(url);
+      expect(dims.width).toBe(50);
+    });
+
+    it('does not create a worker when no compression is needed', () => {
+      const png = imageFile('a.png');
+
+      component.onFilesSelected(selectionEvent([png]));
+
+      expect((component as any).compressionWorker).toBeFalsy();
+      expect(component.selectedPhotos).toEqual([png]);
+    });
+
+    it('falls back to the main thread when the worker request fails', async () => {
+      component.maxWidth = 50;
+      spyOn(component as any, 'compressInWorker').and.returnValue(
+        Promise.reject(new Error('boom'))
+      );
+      const mainSpy = spyOn(component as any, 'compressImageOnMainThread').and.callThrough();
+
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(400);
+
+      expect(mainSpy).toHaveBeenCalled();
+      expect(component.selectedPhotos.length).toBe(1);
+      const url = URL.createObjectURL(component.selectedPhotos[0]);
+      const dims = await imageDims(url);
+      URL.revokeObjectURL(url);
+      expect(dims.width).toBe(50);
+    });
+
+    it('terminates the worker on destroy', async () => {
+      component.maxWidth = 50;
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(400);
+
+      const worker = (component as any).compressionWorker as Worker;
+      expect(worker).toBeTruthy();
+      spyOn(worker, 'terminate');
+      component.ngOnDestroy();
+
+      expect(worker.terminate).toHaveBeenCalled();
+      expect((component as any).compressionWorker).toBeFalsy();
+    });
+  });
+
   describe('paste from clipboard', () => {
     it('adds images pasted from the clipboard', () => {
       const file = imageFile('pasted.png');
