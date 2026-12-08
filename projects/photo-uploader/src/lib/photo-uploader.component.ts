@@ -2,11 +2,13 @@ import {
   Component,
   ContentChild,
   ElementRef,
+  EventEmitter,
   HostListener,
   Input,
   NgZone,
   OnDestroy,
   Optional,
+  Output,
   Self,
   TemplateRef,
   ViewChild
@@ -48,6 +50,23 @@ export interface PhotoUploaderThumbActionsContext {
   crop: () => void;
 }
 
+/**
+ * Per-image metadata exposed through the `metadata` getter and the granular
+ * output events (`photoAdded`, `photoRemoved`, `reordered`, `ready`).
+ */
+export interface PhotoMeta {
+  /** Final file stored by the uploader (after HEIC conversion, compression and/or cropping). */
+  file: File;
+  /** File exactly as the user selected, dropped, pasted or captured it. */
+  original: File;
+  /** Final dimensions of `file`, or `null` until they have been read (or if reading failed). */
+  dimension: { width: number; height: number } | null;
+  /** `file.size / original.size` — e.g. `0.05` means the photo is now 5% of its original size. */
+  compressionRatio: number | null;
+  /** Set when the photo could not be processed — the original file is kept in that case. */
+  error?: string;
+}
+
 @Component({
   selector: 'photo-uploader',
   standalone: true,
@@ -67,6 +86,17 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   @Input() compressionConcurrency = 3;
   /** Run the heavy re-encoding in a Web Worker (falls back to the main thread when unavailable). */
   @Input() enableWorker = true;
+
+  // ---------- Outputs (eventos granulares) ----------
+
+  /** Emitted after a batch of photos is added, with the metadata of each new photo. */
+  @Output() photoAdded = new EventEmitter<PhotoMeta[]>();
+  /** Emitted whenever a photo leaves the list (remove button, `clearPhotos()` or `maxFiles` eviction). */
+  @Output() photoRemoved = new EventEmitter<PhotoMeta>();
+  /** Emitted after a photo is moved, with its origin and destination indexes. */
+  @Output() reordered = new EventEmitter<{ from: number; to: number }>();
+  /** Emitted when every current photo has complete metadata (dimensions already read). */
+  @Output() ready = new EventEmitter<PhotoMeta[]>();
 
   @Input() height = '200px';
   @Input() thumbnailSize = 100;
@@ -125,6 +155,11 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   announcement = '';
   private destroyed = false;
 
+  /** Per-image metadata, aligned index-by-index with `selectedPhotos`. */
+  private photoMeta: PhotoMeta[] = [];
+  /** Outstanding thumbnail-dimension reads; `ready` fires when it reaches 0. */
+  private dimsPending = 0;
+
   private compressionWorker?: Worker;
   private workerBlobUrl?: string;
   private workerBroken = false;
@@ -150,11 +185,20 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
 
   writeValue(files: File[] | null): void {
     this.clearThumbnails();
+    this.photoMeta = [];
     this.selectedPhotos = files ?? [];
 
     this.selectedPhotos.forEach((file, index) => {
       this.thumbnails.push(URL.createObjectURL(file));
       this.thumbMeta.push(null);
+      // Value written from outside: there is no separate "original" to track,
+      // so the file itself is its own original (ratio 1, no events emitted).
+      this.photoMeta.push({
+        file,
+        original: file,
+        dimension: null,
+        compressionRatio: file.size > 0 ? 1 : null
+      });
       this.queueDimsLoad(index);
     });
   }
@@ -281,6 +325,30 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  // ---------- Metadata por imagen ----------
+
+  /**
+   * Per-image metadata aligned with `selectedPhotos` (same order and length).
+   * Returns a snapshot, so mutating it never affects the component; subscribe
+   * to `photoAdded` / `ready` to be notified of changes.
+   */
+  get metadata(): PhotoMeta[] {
+    return this.photoMeta.map((meta) => this.snapshotMeta(meta));
+  }
+
+  private snapshotMeta(meta: PhotoMeta): PhotoMeta {
+    return {
+      ...meta,
+      dimension: meta.dimension ? { ...meta.dimension } : null
+    };
+  }
+
+  private emitReady(): void {
+    if (!this.destroyed) {
+      this.ready.emit(this.metadata);
+    }
+  }
+
   // ---------- Content projection (ng-template) ----------
 
   /** Context passed to a custom `#placeholder` template. */
@@ -305,10 +373,19 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     if (!url) {
       return;
     }
+    this.dimsPending++;
     this.readImageDims(url).then((dims) => {
       this.ngZone.run(() => {
         if (dims && this.thumbnails[index] === url) {
           this.thumbMeta[index] = dims;
+          const meta = this.photoMeta[index];
+          if (meta) {
+            meta.dimension = dims;
+          }
+        }
+        this.dimsPending--;
+        if (this.dimsPending === 0) {
+          this.emitReady();
         }
       });
     });
@@ -642,6 +719,13 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
           this.thumbnails[index] = URL.createObjectURL(cropped);
           this.thumbMeta[index] = null;
           this.selectedPhotos[index] = cropped;
+          const meta = this.photoMeta[index];
+          if (meta) {
+            meta.file = cropped;
+            meta.dimension = null;
+            meta.compressionRatio =
+              meta.original.size > 0 ? cropped.size / meta.original.size : null;
+          }
           this.notifyForm();
           this.queueDimsLoad(index);
           this.announce('Foto recortada');
@@ -740,7 +824,11 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     this.thumbnails.splice(index, 1);
     this.thumbMeta.splice(index, 1);
     this.selectedPhotos.splice(index, 1);
+    const removed = this.photoMeta.splice(index, 1);
     this.notifyForm();
+    if (removed[0]) {
+      this.photoRemoved.emit(this.snapshotMeta(removed[0]));
+    }
     const total = this.selectedPhotos.length;
     this.announce(
       total === 0 ? 'Todas las fotos eliminadas' : `Foto eliminada. Total: ${total} fotos`
@@ -799,7 +887,10 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     this.thumbMeta.splice(to, 0, meta);
     const [photo] = this.selectedPhotos.splice(from, 1);
     this.selectedPhotos.splice(to, 0, photo);
+    const [photoMeta] = this.photoMeta.splice(from, 1);
+    this.photoMeta.splice(to, 0, photoMeta);
     this.notifyForm();
+    this.reordered.emit({ from, to });
   }
 
   // ---------- Reordenado táctil (long-press) ----------
@@ -900,9 +991,11 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     if (this.isDisabled) {
       return;
     }
+    const removed = this.photoMeta.splice(0);
     this.clearThumbnails();
     this.selectedPhotos = [];
     this.notifyForm();
+    removed.forEach((meta) => this.photoRemoved.emit(this.snapshotMeta(meta)));
     this.announce('Todas las fotos eliminadas');
     setTimeout(() => {
       if (!this.destroyed) {
@@ -980,6 +1073,10 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
       accepted = accepted.slice(0, this.maxFiles);
     }
 
+    // Files exactly as the user provided them, index-aligned with the batch
+    // (HEIC conversion and compression both preserve the order).
+    const originals = [...accepted];
+
     // HEIC/HEIF → JPEG. This only awaits when the batch contains HEIC files,
     // so plain image batches keep their synchronous behaviour.
     let heicConverted = 0;
@@ -990,15 +1087,27 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     }
 
     if (!this.isCompressionEnabled()) {
-      this.addPhotos(accepted, heicConverted);
+      this.addPhotos(accepted, heicConverted, originals);
       return;
     }
 
     const processed = await this.compressImages(accepted);
-    this.ngZone.run(() => this.addPhotos(processed, heicConverted));
+    this.ngZone.run(() =>
+      this.addPhotos(
+        processed.map((result) => result.file),
+        heicConverted,
+        originals,
+        processed.map((result) => result.error)
+      )
+    );
   }
 
-  private addPhotos(files: File[], heicConverted = 0): void {
+  private addPhotos(
+    files: File[],
+    heicConverted = 0,
+    originals?: File[],
+    errors?: (string | undefined)[]
+  ): void {
     let evicted = 0;
     if (this.maxFiles !== undefined) {
       const excess = this.selectedPhotos.length + files.length - this.maxFiles;
@@ -1008,10 +1117,23 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     }
 
     const startIndex = this.thumbnails.length;
-    files.forEach((file) => {
+    const added: PhotoMeta[] = [];
+    files.forEach((file, i) => {
+      const original = originals?.[i] ?? file;
       this.thumbnails.push(URL.createObjectURL(file));
       this.thumbMeta.push(null);
       this.selectedPhotos.push(file);
+      const meta: PhotoMeta = {
+        file,
+        original,
+        dimension: null,
+        compressionRatio: original.size > 0 ? file.size / original.size : null
+      };
+      if (errors?.[i]) {
+        meta.error = errors[i];
+      }
+      this.photoMeta.push(meta);
+      added.push(meta);
     });
     this.notifyForm();
     const total = this.selectedPhotos.length;
@@ -1026,6 +1148,9 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
       message += `, ${heicConverted} ${heicConverted === 1 ? 'HEIC convertido' : 'HEIC convertidos'} a JPEG`;
     }
     this.announce(message);
+    if (added.length > 0) {
+      this.photoAdded.emit(added.map((meta) => this.snapshotMeta(meta)));
+    }
     files.forEach((_, i) => this.queueDimsLoad(startIndex + i));
   }
 
@@ -1039,6 +1164,10 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
       }
       this.thumbMeta.shift();
       this.selectedPhotos.shift();
+      const evicted = this.photoMeta.shift();
+      if (evicted) {
+        this.photoRemoved.emit(this.snapshotMeta(evicted));
+      }
       removed++;
     }
     return removed;
@@ -1053,11 +1182,11 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
    * Results are stored by index, so the original order is always preserved no matter
    * which task finishes first. Values below 1 (or non-finite) fall back to 1.
    */
-  private async compressImages(files: File[]): Promise<File[]> {
+  private async compressImages(files: File[]): Promise<{ file: File; error?: string }[]> {
     const limit = Number.isFinite(this.compressionConcurrency)
       ? Math.max(1, Math.floor(this.compressionConcurrency))
       : 1;
-    const result = new Array<File>(files.length);
+    const result = new Array<{ file: File; error?: string }>(files.length);
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
       while (nextIndex < files.length) {
@@ -1072,17 +1201,17 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     return result;
   }
 
-  private async compressImage(file: File): Promise<File> {
+  private async compressImage(file: File): Promise<{ file: File; error?: string }> {
     const mime = file.type;
     if (!/^image\/(jpeg|png|webp)$/.test(mime)) {
-      return file;
+      return { file };
     }
 
     const orientation = mime === 'image/jpeg' ? await this.readExifOrientation(file) : 1;
 
     if (this.enableWorker) {
       try {
-        return await this.compressInWorker(file, orientation);
+        return { file: await this.compressInWorker(file, orientation) };
       } catch {
         // Worker unavailable (CSP, unsupported APIs or decode error):
         // compression still happens on the main thread below.
@@ -1186,7 +1315,10 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
 
   // ---------- Main-thread path (fallback / enableWorker = false) ----------
 
-  private compressImageOnMainThread(file: File, orientation: number): Promise<File> {
+  private compressImageOnMainThread(
+    file: File,
+    orientation: number
+  ): Promise<{ file: File; error?: string }> {
     const mime = file.type;
     return new Promise((resolve) => {
       const url = URL.createObjectURL(file);
@@ -1199,7 +1331,7 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
         const maxHeight = this.maxHeight ?? height;
         const scale = Math.min(1, maxWidth / width, maxHeight / height);
         if (scale >= 1 && orientation <= 1) {
-          resolve(file);
+          resolve({ file });
           return;
         }
         const outW = Math.max(1, Math.round(width * scale));
@@ -1209,21 +1341,22 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
         canvas.height = outH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(file);
+          resolve({ file });
           return;
         }
         ctx.drawImage(image, 0, 0, outW, outH);
         canvas.toBlob((blob) => {
           if (!blob) {
-            resolve(file);
+            resolve({ file });
             return;
           }
-          resolve(new File([blob], file.name, { type: mime }));
+          resolve({ file: new File([blob], file.name, { type: mime }) });
         }, mime, this.quality);
       };
       image.onerror = () => {
         URL.revokeObjectURL(url);
-        resolve(file);
+        // The image could not be decoded: keep the original and surface the error.
+        resolve({ file, error: 'Image could not be decoded; the original file was kept' });
       };
       image.src = url;
     });

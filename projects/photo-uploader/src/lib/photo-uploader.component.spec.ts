@@ -1,7 +1,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Component, ElementRef, ViewChild } from '@angular/core';
 
-import { PhotoUploaderComponent } from './photo-uploader.component';
+import { PhotoMeta, PhotoUploaderComponent } from './photo-uploader.component';
 
 @Component({
   selector: 'pu-projection-host',
@@ -629,10 +629,11 @@ describe('PhotoUploaderComponent', () => {
       const delays = [60, 10, 30];
       spyOn(component as any, 'compressImage').and.callFake(
         (f: File) =>
-          new Promise<File>((resolve) => {
+          new Promise<{ file: File }>((resolve) => {
             const delay = delays[files.indexOf(f)] ?? 0;
             setTimeout(
-              () => resolve(new File([new Uint8Array(4)], f.name, { type: 'image/png' })),
+              () =>
+                resolve({ file: new File([new Uint8Array(4)], f.name, { type: 'image/png' }) }),
               delay
             );
           })
@@ -724,6 +725,127 @@ describe('PhotoUploaderComponent', () => {
 
       expect(worker.terminate).toHaveBeenCalled();
       expect((component as any).compressionWorker).toBeFalsy();
+    });
+  });
+
+  describe('metadata & events', () => {
+    it('emits photoAdded with file, original and compression ratio', async () => {
+      component.maxWidth = 50;
+      const addedSpy = jasmine.createSpy('photoAdded');
+      component.photoAdded.subscribe(addedSpy);
+
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(400);
+
+      expect(addedSpy).toHaveBeenCalledTimes(1);
+      const metas: PhotoMeta[] = addedSpy.calls.mostRecent().args[0];
+      expect(metas.length).toBe(1);
+      expect(metas[0].file).toBe(component.selectedPhotos[0]);
+      expect(metas[0].original).toBe(big);
+      expect(metas[0].original.size).toBeGreaterThan(metas[0].file.size);
+      expect(metas[0].compressionRatio).toBeLessThan(1);
+      expect(metas[0].dimension).toBeNull();
+      expect(metas[0].error).toBeUndefined();
+    });
+
+    it('keeps the metadata aligned through reorder and removal', () => {
+      const a = imageFile('a.png');
+      const b = imageFile('b.png');
+      const c = imageFile('c.png');
+      component.onFilesSelected(selectionEvent([a, b, c]));
+      expect(component.metadata.map((m) => m.original)).toEqual([a, b, c]);
+
+      (component as any).applyMove(0, 2);
+      expect(component.metadata.map((m) => m.original)).toEqual([b, c, a]);
+
+      component.removePhoto(1);
+      expect(component.metadata.map((m) => m.original)).toEqual([b, a]);
+      expect(component.metadata.length).toBe(component.selectedPhotos.length);
+      expect(component.metadata.map((m) => m.file)).toEqual(component.selectedPhotos);
+    });
+
+    it('emits reordered with the origin and destination indexes', () => {
+      component.onFilesSelected(
+        selectionEvent([imageFile('a.png'), imageFile('b.png'), imageFile('c.png')])
+      );
+      const reorderedSpy = jasmine.createSpy('reordered');
+      component.reordered.subscribe(reorderedSpy);
+
+      (component as any).applyMove(2, 0);
+
+      expect(reorderedSpy).toHaveBeenCalledWith({ from: 2, to: 0 });
+      expect(component.selectedPhotos.map((f) => f.name)).toEqual(['c.png', 'a.png', 'b.png']);
+    });
+
+    it('emits photoRemoved with the metadata of the removed photo', () => {
+      const a = imageFile('a.png');
+      const b = imageFile('b.png');
+      component.onFilesSelected(selectionEvent([a, b]));
+      const removedSpy = jasmine.createSpy('photoRemoved');
+      component.photoRemoved.subscribe(removedSpy);
+
+      component.removePhoto(0);
+
+      expect(removedSpy).toHaveBeenCalledTimes(1);
+      expect(removedSpy.calls.mostRecent().args[0].original).toBe(a);
+      expect(component.metadata.map((m) => m.original)).toEqual([b]);
+    });
+
+    it('emits photoRemoved for every photo when cleared', () => {
+      component.onFilesSelected(selectionEvent([imageFile('a.png'), imageFile('b.png')]));
+      const removedSpy = jasmine.createSpy('photoRemoved');
+      component.photoRemoved.subscribe(removedSpy);
+
+      component.clearPhotos();
+
+      expect(removedSpy).toHaveBeenCalledTimes(2);
+      expect(component.metadata).toEqual([]);
+      expect(component.selectedPhotos).toEqual([]);
+    });
+
+    it('emits photoRemoved when maxFiles evicts the oldest photo', () => {
+      component.maxFiles = 1;
+      const a = imageFile('a.png');
+      const b = imageFile('b.png');
+      component.onFilesSelected(selectionEvent([a]));
+      const removedSpy = jasmine.createSpy('photoRemoved');
+      component.photoRemoved.subscribe(removedSpy);
+
+      component.onFilesSelected(selectionEvent([b]));
+
+      expect(removedSpy).toHaveBeenCalledTimes(1);
+      expect(removedSpy.calls.mostRecent().args[0].original).toBe(a);
+      expect(component.metadata.map((m) => m.original)).toEqual([b]);
+    });
+
+    it('emits ready with complete metadata once dimensions are read', async () => {
+      component.maxWidth = 50;
+      const readySpy = jasmine.createSpy('ready');
+      component.ready.subscribe(readySpy);
+
+      const big = await makeImageFile(400, 300);
+      component.onFilesSelected(selectionEvent([big]));
+      await wait(500);
+
+      expect(readySpy).toHaveBeenCalledTimes(1);
+      const metas: PhotoMeta[] = readySpy.calls.mostRecent().args[0];
+      expect(metas[0].dimension).toEqual({ width: 50, height: 38 });
+      expect(component.metadata[0].dimension).toEqual({ width: 50, height: 38 });
+    });
+
+    it('records an error when the image cannot be decoded and keeps the original', async () => {
+      component.maxWidth = 50;
+      const bad = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0])], 'bad.png', {
+        type: 'image/png'
+      });
+
+      component.onFilesSelected(selectionEvent([bad]));
+      await wait(500);
+
+      expect(component.selectedPhotos[0]).toBe(bad);
+      expect(component.metadata[0].file).toBe(bad);
+      expect(component.metadata[0].error).toContain('decoded');
     });
   });
 
@@ -1403,6 +1525,22 @@ describe('PhotoUploaderComponent', () => {
       expect(onChangeSpy).toHaveBeenCalledWith([cropped]);
       expect(component.thumbMeta[0]).toEqual({ width: 300, height: 300 });
       expect(component.announcement).toContain('Foto recortada');
+    });
+
+    it('updates the metadata of a cropped photo', async () => {
+      const file = await makeImageFile(400, 300);
+      await setupCrop(file, { aspect: '1:1' });
+
+      component.applyCrop();
+      await waitUntil(() => !component.cropOpen);
+      await wait(200);
+
+      const cropped = component.selectedPhotos[0];
+      expect(cropped).not.toBe(file);
+      expect(component.metadata[0].file).toBe(cropped);
+      expect(component.metadata[0].original).toBe(file);
+      expect(component.metadata[0].dimension).toEqual({ width: 300, height: 300 });
+      expect(component.metadata[0].compressionRatio).toBe(cropped.size / file.size);
     });
 
     it('crops the zoomed region with the free aspect ratio', async () => {

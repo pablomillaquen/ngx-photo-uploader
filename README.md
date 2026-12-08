@@ -21,6 +21,7 @@
 - Image compression (`maxWidth`, `maxHeight`, `quality`)
 - Concurrent image compression with a configurable limit (`compressionConcurrency`, default 3)
 - Web Worker re-encoding — the UI never freezes with large batches (automatic main-thread fallback)
+- Per-image metadata (`{ file, original, dimension, compressionRatio, error }`) with granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
 - EXIF orientation correction (rotated phone photos display correctly)
 - Reorder thumbnails — drag & drop on desktop, long-press on touch
 - Responsive thumbnail grid — fluid, square thumbnails that adapt to any screen size
@@ -271,6 +272,52 @@ Notes:
 - The badges move up while custom actions are shown; tune the offset with the `--thumb-actions-height` CSS custom property (default `34px`).
 - Arrow-key reordering is ignored while focus is inside your actions, so your buttons keep their own keyboard behaviour.
 
+## Metadata & events
+
+Every photo carries its own metadata, exposed through the `metadata` getter and four granular outputs:
+
+```ts
+interface PhotoMeta {
+  file: File; // final file (after HEIC conversion, compression and/or cropping)
+  original: File; // file exactly as the user selected, dropped, pasted or captured it
+  dimension: { width: number; height: number } | null; // final dimensions (null until read)
+  compressionRatio: number | null; // file.size / original.size (0.05 = 5% of the original)
+  error?: string; // set when the photo could not be processed (the original is kept)
+}
+```
+
+| Output         | Payload        | When it fires                                                                       |
+| -------------- | -------------- | ----------------------------------------------------------------------------------- |
+| `photoAdded`   | `PhotoMeta[]`  | After a batch of photos is added                                                    |
+| `photoRemoved` | `PhotoMeta`    | A photo leaves the list (remove button, `clearPhotos()` or `maxFiles` auto-eviction) |
+| `reordered`    | `{ from, to }` | A photo is moved (drag & drop, touch long-press or arrow keys)                      |
+| `ready`        | `PhotoMeta[]`  | Every current photo has complete metadata (dimensions already read)                 |
+
+```html
+<photo-uploader
+  (photoAdded)="onAdded($event)"
+  (photoRemoved)="onRemoved($event)"
+  (reordered)="onReordered($event)"
+  (ready)="onReady($event)"
+/>
+```
+
+```ts
+import { PhotoMeta } from 'ngx-photo-uploader';
+
+onAdded(photos: PhotoMeta[]) {
+  console.log(photos.map((p) => `${p.original.name} → ${p.file.name} (${p.compressionRatio})`));
+}
+```
+
+Notes:
+
+- The `metadata` getter returns the current snapshot aligned with `selectedPhotos` (same order and length); mutating it never affects the component.
+- Events carry **snapshots**, not live references — subscribe to `photoAdded` / `ready` to be notified of changes.
+- `photoAdded` fires right away, while `dimension` is still `null`; use `ready` when you need the final dimensions.
+- `compressionRatio` compares the final file against the **original** (`1` = unchanged), so it stays meaningful after HEIC conversion and cropping.
+- When a photo cannot be decoded, it is kept as-is and `error` explains what happened — the upload never fails because of it.
+
 ## Bundled validators
 
 The library exports reusable validators:
@@ -358,6 +405,7 @@ npm test        # runs the unit tests (requires Chrome/Chromium)
 - ✅ HEIC/HEIF support (iPhone photos) — converted to JPEG, decoder lazy-loaded
 - ✅ Concurrent image compression with a concurrency limit (`compressionConcurrency`)
 - ✅ Web Worker for heavy re-encoding (non-blocking UI)
+- ✅ Per-image metadata + granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
 
 **1. Mobile support — highest priority** (an operator using an app from a phone with fingers only)
 
@@ -380,7 +428,6 @@ _Complete — all visual items shipped._
 
 **4. Processing & API**
 
-- Per-image metadata output (`{ file, original, dimension, compressionRatio, error }`) and granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
 - Per-format quality settings (`jpgQuality`, `pngCompression`) instead of a single `quality`
 - Cancellable processing (`AbortController`) with per-thumbnail error state and retry
 - SSR / hydration support verification
