@@ -849,6 +849,125 @@ describe('PhotoUploaderComponent', () => {
     });
   });
 
+  describe('per-format quality', () => {
+    it('sends jpgQuality (not quality) as the JPEG quality to the worker', async () => {
+      const postSpy = spyOn(Worker.prototype, 'postMessage').and.callThrough();
+      component.maxWidth = 50;
+      component.quality = 0.9;
+      component.jpgQuality = 0.1;
+
+      const jpeg = await makeImageFile(400, 300, 'image/jpeg', 'photo.jpg');
+      component.onFilesSelected(selectionEvent([jpeg]));
+      await wait(400);
+
+      expect(postSpy).toHaveBeenCalled();
+      const msg = postSpy.calls.mostRecent().args[0] as { quality: number };
+      expect(msg.quality).toBe(0.1);
+      expect(component.selectedPhotos.length).toBe(1);
+    });
+
+    it('uses jpgQuality (not quality) for the main-thread encoder', async () => {
+      const qualities: (number | undefined)[] = [];
+      const original = HTMLCanvasElement.prototype.toBlob;
+      spyOn(HTMLCanvasElement.prototype, 'toBlob').and.callFake(function (
+        this: HTMLCanvasElement,
+        callback: BlobCallback,
+        type?: string,
+        quality?: number
+      ) {
+        qualities.push(quality);
+        original.call(this, callback, type, quality);
+      });
+
+      component.enableWorker = false;
+      component.quality = 0.9;
+      component.jpgQuality = 0.1;
+      component.maxWidth = 50;
+
+      const jpeg = await makeImageFile(400, 300, 'image/jpeg', 'photo.jpg');
+      component.onFilesSelected(selectionEvent([jpeg]));
+      await wait(400);
+
+      expect(component.selectedPhotos.length).toBe(1);
+      expect(qualities).toContain(0.1);
+      expect(qualities).not.toContain(0.9);
+    });
+
+    it('re-encodes PNGs with pngCompression even without size limits', async () => {
+      component.pngCompression = 9;
+      const png = await makeImageFile(200, 150, 'image/png', 'shot.png');
+
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(400);
+
+      expect(component.selectedPhotos.length).toBe(1);
+      expect(component.selectedPhotos[0]).not.toBe(png);
+      const url = URL.createObjectURL(component.selectedPhotos[0]);
+      const dims = await imageDims(url);
+      URL.revokeObjectURL(url);
+      expect(dims).toEqual({ width: 200, height: 150 });
+    });
+
+    it('produces a much larger file at level 0 (stored) than at level 9', async () => {
+      const png = await makeImageFile(400, 300, 'image/png', 'blank.png');
+
+      component.pngCompression = 0;
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(400);
+      const level0 = component.selectedPhotos[0].size;
+
+      component.clearPhotos();
+      component.pngCompression = 9;
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(400);
+      const level9 = component.selectedPhotos[0].size;
+
+      expect(level0).toBeGreaterThan(level9 * 10);
+    });
+
+    it('bypasses the Web Worker for PNGs when pngCompression is set', async () => {
+      component.pngCompression = 5;
+      const png = await makeImageFile(100, 80, 'image/png', 'x.png');
+
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(400);
+
+      expect((component as any).compressionWorker).toBeFalsy();
+      expect(component.selectedPhotos.length).toBe(1);
+    });
+
+    it('does not process JPEGs when only jpgQuality is set', async () => {
+      component.jpgQuality = 0.2;
+      const jpeg = await makeImageFile(400, 300, 'image/jpeg', 'keep.jpg');
+
+      component.onFilesSelected(selectionEvent([jpeg]));
+      await wait(300);
+
+      expect(component.selectedPhotos[0]).toBe(jpeg);
+      expect((component as any).compressionWorker).toBeFalsy();
+    });
+
+    it('clamps jpgQuality and pngCompression to their valid ranges', () => {
+      component.quality = 0.9;
+
+      component.jpgQuality = 5;
+      expect((component as any).effectiveJpegQuality()).toBe(1);
+      component.jpgQuality = -1;
+      expect((component as any).effectiveJpegQuality()).toBe(0);
+      component.jpgQuality = undefined;
+      expect((component as any).effectiveJpegQuality()).toBe(0.9);
+
+      component.pngCompression = 15;
+      expect((component as any).effectivePngLevel()).toBe(9);
+      component.pngCompression = -3;
+      expect((component as any).effectivePngLevel()).toBe(0);
+      component.pngCompression = 3.7;
+      expect((component as any).effectivePngLevel()).toBe(3);
+      component.pngCompression = undefined;
+      expect((component as any).effectivePngLevel()).toBeNull();
+    });
+  });
+
   describe('paste from clipboard', () => {
     it('adds images pasted from the clipboard', () => {
       const file = imageFile('pasted.png');

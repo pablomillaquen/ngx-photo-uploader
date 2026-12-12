@@ -16,6 +16,7 @@ import {
 import { NgTemplateOutlet } from '@angular/common';
 import { ControlValueAccessor, NgControl } from '@angular/forms';
 import { COMPRESSION_WORKER_SOURCE } from './compression.worker';
+import { encodePng } from './png-encoder';
 
 /**
  * Context of a custom `#placeholder` template projected into the empty drop zone.
@@ -81,7 +82,16 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
 
   @Input() maxWidth?: number;
   @Input() maxHeight?: number;
+  /** Default quality for JPEG/WebP output (0–1); overridden per format by `jpgQuality`. */
   @Input() quality = 0.9;
+  /** Quality for JPEG/WebP output (0–1). Takes effect while compression runs (`maxWidth`/`maxHeight`). */
+  @Input() jpgQuality?: number;
+  /**
+   * PNG compression effort (0–9): 0 = stored (no compression), 1–8 = fixed row
+   * filter, 9 = adaptive (best). When set, PNGs are re-encoded by the built-in
+   * encoder even within the size limits, on the main thread.
+   */
+  @Input() pngCompression?: number;
   /** Maximum number of images compressed simultaneously (values below 1 are treated as 1). */
   @Input() compressionConcurrency = 3;
   /** Run the heavy re-encoding in a Web Worker (falls back to the main thread when unavailable). */
@@ -699,8 +709,9 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
     const mime = /^image\/(jpeg|png|webp)$/.test(file.type) ? file.type : 'image/jpeg';
     this.cropLoading = true;
-    canvas.toBlob(
-      (blob) => {
+    void this.encodeCanvas(canvas, mime)
+      .catch(() => null)
+      .then((blob) => {
         this.ngZone.run(() => {
           if (this.destroyed) {
             return;
@@ -730,10 +741,7 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
           this.queueDimsLoad(index);
           this.announce('Foto recortada');
         });
-      },
-      mime,
-      this.quality
-    );
+      });
   }
 
   // ---------- Selección de archivos ----------
@@ -1174,7 +1182,29 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   }
 
   private isCompressionEnabled(): boolean {
-    return this.maxWidth != null || this.maxHeight != null;
+    return this.maxWidth != null || this.maxHeight != null || this.pngCompression != null;
+  }
+
+  /** Quality actually applied to JPEG/WebP output: `jpgQuality` (clamped to 0–1) overrides `quality`. */
+  private effectiveJpegQuality(): number {
+    const quality = this.jpgQuality;
+    return Number.isFinite(quality)
+      ? Math.min(1, Math.max(0, quality as number))
+      : this.quality;
+  }
+
+  /** PNG effort level (0–9), or `null` when `pngCompression` is not configured. */
+  private effectivePngLevel(): number | null {
+    const level = this.pngCompression;
+    if (level == null || !Number.isFinite(level)) {
+      return null;
+    }
+    return Math.min(9, Math.max(0, Math.floor(level)));
+  }
+
+  /** Whether this file will be encoded by the built-in PNG encoder (bypasses the Web Worker). */
+  private usesBuiltinPngEncoder(mime: string): boolean {
+    return mime === 'image/png' && this.effectivePngLevel() !== null;
   }
 
   /**
@@ -1209,7 +1239,9 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
 
     const orientation = mime === 'image/jpeg' ? await this.readExifOrientation(file) : 1;
 
-    if (this.enableWorker) {
+    // PNGs with a configured level need the built-in encoder, which only runs
+    // on the main thread — the worker's encoder cannot honour `pngCompression`.
+    if (this.enableWorker && !this.usesBuiltinPngEncoder(mime)) {
       try {
         return { file: await this.compressInWorker(file, orientation) };
       } catch {
@@ -1236,7 +1268,7 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
         blob: file,
         maxWidth: this.maxWidth,
         maxHeight: this.maxHeight,
-        quality: this.quality,
+        quality: this.effectiveJpegQuality(),
         mime: file.type,
         orientation
       });
@@ -1320,17 +1352,19 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     orientation: number
   ): Promise<{ file: File; error?: string }> {
     const mime = file.type;
+    // A configured PNG level must be honoured even when no scaling is needed.
+    const forceEncode = this.usesBuiltinPngEncoder(mime);
     return new Promise((resolve) => {
       const url = URL.createObjectURL(file);
       const image = new Image();
-      image.onload = () => {
+      image.onload = async () => {
         URL.revokeObjectURL(url);
         const width = image.naturalWidth;
         const height = image.naturalHeight;
         const maxWidth = this.maxWidth ?? width;
         const maxHeight = this.maxHeight ?? height;
         const scale = Math.min(1, maxWidth / width, maxHeight / height);
-        if (scale >= 1 && orientation <= 1) {
+        if (scale >= 1 && orientation <= 1 && !forceEncode) {
           resolve({ file });
           return;
         }
@@ -1345,13 +1379,17 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
           return;
         }
         ctx.drawImage(image, 0, 0, outW, outH);
-        canvas.toBlob((blob) => {
-          if (!blob) {
-            resolve({ file });
-            return;
-          }
-          resolve({ file: new File([blob], file.name, { type: mime }) });
-        }, mime, this.quality);
+        let blob: Blob | null = null;
+        try {
+          blob = await this.encodeCanvas(canvas, mime);
+        } catch {
+          blob = null;
+        }
+        if (!blob) {
+          resolve({ file });
+          return;
+        }
+        resolve({ file: new File([blob], file.name, { type: mime }) });
       };
       image.onerror = () => {
         URL.revokeObjectURL(url);
@@ -1359,6 +1397,32 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
         resolve({ file, error: 'Image could not be decoded; the original file was kept' });
       };
       image.src = url;
+    });
+  }
+
+  /**
+   * Encodes a canvas honouring the per-format settings: PNGs with a configured
+   * `pngCompression` level go through the built-in encoder (the browser ignores
+   * quality for PNG); everything else uses the browser's `toBlob` with the
+   * effective JPEG/WebP quality. Returns `null` when encoding fails.
+   */
+  private async encodeCanvas(canvas: HTMLCanvasElement, mime: string): Promise<Blob | null> {
+    const level = mime === 'image/png' ? this.effectivePngLevel() : null;
+    if (level !== null) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const encoded = await encodePng(
+          ctx.getImageData(0, 0, canvas.width, canvas.height),
+          level
+        );
+        if (encoded) {
+          return encoded;
+        }
+        // Environment cannot encode (no CompressionStream): fall back below.
+      }
+    }
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), mime, this.effectiveJpegQuality());
     });
   }
 

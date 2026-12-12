@@ -19,6 +19,7 @@
 - Camera capture (`getUserMedia`) — front/rear switch, pinch zoom + slider, flash (torch) when supported
 - **HEIC/HEIF support** (iPhone photos) — converted to JPEG, decoder lazy-loaded
 - Image compression (`maxWidth`, `maxHeight`, `quality`)
+- Per-format quality — `jpgQuality` (JPEG/WebP) and `pngCompression` (PNG effort 0–9, built-in encoder)
 - Concurrent image compression with a configurable limit (`compressionConcurrency`, default 3)
 - Web Worker re-encoding — the UI never freezes with large batches (automatic main-thread fallback)
 - Per-image metadata (`{ file, original, dimension, compressionRatio, error }`) with granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
@@ -90,6 +91,8 @@ The control value is always `File[]`, ready for `FormData`, REST APIs, or multip
 | `maxWidth`      | `number` | *unlimited*        | Max width in px (keeps aspect ratio) |
 | `maxHeight`     | `number` | *unlimited*        | Max height in px (keeps aspect ratio) |
 | `quality`       | `number` | `0.9`              | JPEG/WebP compression quality (0-1) |
+| `jpgQuality`    | `number` | falls back to `quality` | JPEG/WebP quality (0-1), overrides `quality` while compression runs |
+| `pngCompression` | `number` | *disabled*        | PNG effort 0-9 (0 = stored, 9 = adaptive) — re-encodes PNGs even within the size limits |
 | `compressionConcurrency` | `number` | `3` | Max images compressed simultaneously (min 1) |
 | `enableWorker` | `boolean` | `true` | Compress in a Web Worker (main-thread fallback otherwise) |
 | `height`        | `string` | `200px`            | Container height            |
@@ -158,9 +161,45 @@ Set `maxWidth` and/or `maxHeight` to automatically scale down images **before** 
 ```
 
 - Only JPEG, PNG and WebP images are compressed; GIF and SVG are kept as-is.
-- Images already within the limits are left untouched (no re-encoding).
+- Images already within the limits are left untouched (no re-encoding) — unless `pngCompression` is set, which always re-encodes PNGs.
 - Compression also applies to camera captures and pasted images.
 - Images are compressed **concurrently**: at most `compressionConcurrency` tasks run in parallel (default `3`) while the original batch order is always preserved. Set it to `1` for fully sequential processing.
+
+## Per-format quality
+
+`quality` is a single knob shared by every format — and the browser's canvas encoder only honours it for JPEG/WebP. For finer control the component adds two inputs:
+
+| Input | Applies to | Notes |
+| ----- | ---------- | ----- |
+| `jpgQuality` (0–1) | JPEG / WebP | Overrides `quality` while compression runs; ignored when `maxWidth`/`maxHeight` are not set (nothing is re-encoded) |
+| `pngCompression` (0–9) | PNG | Encoded by a **built-in, dependency-free PNG encoder**; re-encodes PNGs even when they are already within the size limits |
+
+```html
+<photo-uploader
+  formControlName="photos"
+  [maxWidth]="1024"
+  [jpgQuality]="0.75"
+  [pngCompression]="9"
+></photo-uploader>
+```
+
+`pngCompression` effort levels:
+
+| Level | Strategy |
+| ----- | -------- |
+| `0` | Stored (uncompressed) — fastest, largest output |
+| `1`–`2` | No filter |
+| `3`–`4` | `Sub` filter |
+| `5`–`6` | `Up` filter |
+| `7`–`8` | `Paeth` filter |
+| `9` | Adaptive — all five filters are tried per row and the smallest wins (libpng heuristic) |
+
+Notes:
+
+- **Zero new dependencies**: the encoder ships inside the library and uses the browser's built-in `CompressionStream`. When that API is missing, it falls back to the browser's own PNG encoder (the level is then ignored).
+- PNGs with `pngCompression` are encoded **on the main thread** — the Web Worker's encoder cannot honour the level; JPEG/WebP keep running in the worker.
+- Setting `pngCompression` on its own enables PNG processing — no `maxWidth`/`maxHeight` required.
+- Levels `1`–`9` differ in the row-filter strategy (the browser's deflate level is fixed); `0` produces a truly uncompressed stream.
 
 ## Web Worker
 
@@ -170,6 +209,7 @@ The heavy re-encoding (decode → resize → encode) runs inside a **Web Worker*
 - Automatic **fallback to the main thread** whenever Workers are unavailable (CSP without `worker-src blob:`, SSR, unsupported browsers) — compression never fails because of it, it just runs where it always did
 - Disable it explicitly with `[enableWorker]="false"`
 - The worker is created lazily (only when a batch is actually compressed) and terminated together with the component
+- PNGs with `pngCompression` bypass the worker and are encoded on the main thread by the built-in encoder
 
 ## EXIF orientation
 
@@ -406,6 +446,7 @@ npm test        # runs the unit tests (requires Chrome/Chromium)
 - ✅ Concurrent image compression with a concurrency limit (`compressionConcurrency`)
 - ✅ Web Worker for heavy re-encoding (non-blocking UI)
 - ✅ Per-image metadata + granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
+- ✅ Per-format quality (`jpgQuality`, `pngCompression` with built-in PNG encoder)
 
 **1. Mobile support — highest priority** (an operator using an app from a phone with fingers only)
 
@@ -428,7 +469,6 @@ _Complete — all visual items shipped._
 
 **4. Processing & API**
 
-- Per-format quality settings (`jpgQuality`, `pngCompression`) instead of a single `quality`
 - Cancellable processing (`AbortController`) with per-thumbnail error state and retry
 - SSR / hydration support verification
 
