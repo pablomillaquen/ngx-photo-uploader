@@ -227,6 +227,39 @@ $touch-target: 44px;
         }
       }
 
+      .retry {
+        position: absolute;
+        bottom: -8px;
+        left: -8px;
+        width: $touch-target;
+        height: $touch-target;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: white;
+        border: 1px solid #e65100;
+        border-radius: 50%;
+        cursor: pointer;
+        color: #e65100;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+        z-index: 2;
+
+        svg {
+          width: 18px;
+          height: 18px;
+        }
+
+        &:focus-visible {
+          outline: 2px solid #e65100;
+          outline-offset: 2px;
+        }
+
+        &[disabled] {
+          opacity: 0.4;
+          cursor: not-allowed;
+        }
+      }
+
       .thumb-actions {
         position: absolute;
         left: 4px;
@@ -284,7 +317,8 @@ $touch-target: 44px;
     margin-top: 10px;
 
     .clear,
-    .camera-toggle {
+    .camera-toggle,
+    .cancel-processing {
       min-height: $touch-target;
       padding: 6px 16px;
       border-radius: 4px;
@@ -327,6 +361,16 @@ $touch-target: 44px;
 
       &:hover {
         background: rgba(63, 81, 181, 0.08);
+      }
+    }
+
+    .cancel-processing {
+      border: 1px solid #c62828;
+      background: transparent;
+      color: #c62828;
+
+      &:hover {
+        background: rgba(198, 40, 40, 0.08);
       }
     }
 

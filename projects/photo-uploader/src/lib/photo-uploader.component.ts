@@ -107,6 +107,8 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   @Output() reordered = new EventEmitter<{ from: number; to: number }>();
   /** Emitted when every current photo has complete metadata (dimensions already read). */
   @Output() ready = new EventEmitter<PhotoMeta[]>();
+  /** Emitted after `cancelProcessing()`, with the original files that were discarded. */
+  @Output() cancelled = new EventEmitter<File[]>();
 
   @Input() height = '200px';
   @Input() thumbnailSize = 100;
@@ -169,6 +171,15 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
   private photoMeta: PhotoMeta[] = [];
   /** Outstanding thumbnail-dimension reads; `ready` fires when it reaches 0. */
   private dimsPending = 0;
+  /** Controllers of the batches currently being processed (HEIC conversion or compression). */
+  private activeBatches = new Set<AbortController>();
+  /** Indexes of the thumbnails currently being retried. */
+  private retryingIndices = new Set<number>();
+
+  /** Whether a batch is currently being processed (HEIC conversion or compression). */
+  get isProcessing(): boolean {
+    return this.activeBatches.size > 0;
+  }
 
   private compressionWorker?: Worker;
   private workerBlobUrl?: string;
@@ -1030,10 +1041,16 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
    * The decoder (`heic2any`) is lazy-loaded only when a HEIC file actually arrives,
    * so regular batches never pay its cost. Files that fail to decode are kept as-is.
    */
-  private async convertHeicFiles(files: File[]): Promise<{ files: File[]; converted: number }> {
+  private async convertHeicFiles(
+    files: File[],
+    signal?: AbortSignal
+  ): Promise<{ files: File[]; converted: number }> {
     const result = [...files];
     let converted = 0;
     for (let i = 0; i < files.length; i++) {
+      if (signal?.aborted) {
+        break;
+      }
       if (!this.isHeicFile(files[i])) {
         continue;
       }
@@ -1081,32 +1098,77 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
       accepted = accepted.slice(0, this.maxFiles);
     }
 
-    // Files exactly as the user provided them, index-aligned with the batch
-    // (HEIC conversion and compression both preserve the order).
-    const originals = [...accepted];
+    const controller = new AbortController();
+    this.activeBatches.add(controller);
+    const signal = controller.signal;
+    try {
+      // Files exactly as the user provided them, index-aligned with the batch
+      // (HEIC conversion and compression both preserve the order).
+      const originals = [...accepted];
 
-    // HEIC/HEIF → JPEG. This only awaits when the batch contains HEIC files,
-    // so plain image batches keep their synchronous behaviour.
-    let heicConverted = 0;
-    if (accepted.some((file) => this.isHeicFile(file))) {
-      const conversion = await this.convertHeicFiles(accepted);
-      accepted = conversion.files;
-      heicConverted = conversion.converted;
+      // HEIC/HEIF → JPEG. This only awaits when the batch contains HEIC files,
+      // so plain image batches keep their synchronous behaviour.
+      let heicConverted = 0;
+      if (accepted.some((file) => this.isHeicFile(file))) {
+        const conversion = await this.convertHeicFiles(accepted, signal);
+        accepted = conversion.files;
+        heicConverted = conversion.converted;
+      }
+
+      if (signal.aborted) {
+        // Cancelled during HEIC conversion: nothing has been added yet.
+        this.ngZone.run(() => this.finishCancelled(originals));
+        return;
+      }
+
+      if (!this.isCompressionEnabled()) {
+        this.addPhotos(accepted, heicConverted, originals);
+        return;
+      }
+
+      const processed = await this.compressImages(accepted, signal);
+      const keptFiles: File[] = [];
+      const keptOriginals: File[] = [];
+      const keptErrors: (string | undefined)[] = [];
+      const discarded: File[] = [];
+      // Plain `for` (not `forEach`): cancelled entries leave holes in the
+      // result array, and `forEach` skips them.
+      for (let i = 0; i < processed.length; i++) {
+        const result = processed[i];
+        if (result) {
+          keptFiles.push(result.file);
+          keptOriginals.push(originals[i]);
+          keptErrors.push(result.error);
+        } else {
+          discarded.push(originals[i]);
+        }
+      }
+      this.ngZone.run(() => {
+        if (this.destroyed) {
+          return;
+        }
+        if (keptFiles.length > 0) {
+          this.addPhotos(keptFiles, heicConverted, keptOriginals, keptErrors);
+        }
+        if (signal.aborted && discarded.length > 0) {
+          this.finishCancelled(discarded);
+        }
+      });
+    } finally {
+      this.activeBatches.delete(controller);
     }
+  }
 
-    if (!this.isCompressionEnabled()) {
-      this.addPhotos(accepted, heicConverted, originals);
+  /** Announces a cancellation and emits the originals that were discarded. */
+  private finishCancelled(discarded: File[]): void {
+    if (this.destroyed || discarded.length === 0) {
       return;
     }
-
-    const processed = await this.compressImages(accepted);
-    this.ngZone.run(() =>
-      this.addPhotos(
-        processed.map((result) => result.file),
-        heicConverted,
-        originals,
-        processed.map((result) => result.error)
-      )
+    this.cancelled.emit(discarded);
+    this.announce(
+      discarded.length === 1
+        ? 'Procesamiento cancelado. 1 foto descartada'
+        : `Procesamiento cancelado. ${discarded.length} fotos descartadas`
     );
   }
 
@@ -1181,6 +1243,95 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
     return removed;
   }
 
+  // ---------- Cancelación y retry ----------
+
+  /**
+   * Cancels every batch currently being processed. Tasks that have not started
+   * yet are discarded (their originals are emitted through `cancelled`); tasks
+   * already in flight run to completion and their results are kept.
+   */
+  cancelProcessing(): void {
+    if (!this.isProcessing) {
+      return;
+    }
+    this.activeBatches.forEach((controller) => controller.abort());
+  }
+
+  /** Error message of the photo at `index`, or `null` when it processed fine. */
+  thumbError(index: number): string | null {
+    return this.photoMeta[index]?.error ?? null;
+  }
+
+  /** Whether the photo at `index` is currently being retried. */
+  isRetrying(index: number): boolean {
+    return this.retryingIndices.has(index);
+  }
+
+  /**
+   * Re-runs HEIC conversion + compression for a photo that failed (`error` set),
+   * working on its original file. On success the file, thumbnail and metadata are
+   * replaced and the error is cleared; on failure the error stays in place.
+   */
+  async retry(index: number): Promise<void> {
+    if (this.isDisabled || index < 0 || index >= this.selectedPhotos.length) {
+      return;
+    }
+    const meta = this.photoMeta[index];
+    if (!meta || !meta.error || this.retryingIndices.has(index)) {
+      return;
+    }
+    this.retryingIndices.add(index);
+    try {
+      let file = meta.original;
+      if (this.isHeicFile(file)) {
+        const jpeg = await this.heicToJpeg(file);
+        if (jpeg) {
+          file = jpeg;
+        }
+      }
+      let error: string | undefined;
+      if (this.isCompressionEnabled()) {
+        const result = await this.compressImage(file);
+        file = result.file;
+        error = result.error;
+      }
+      this.ngZone.run(() => {
+        if (this.destroyed) {
+          return;
+        }
+        if (error) {
+          meta.error = error;
+          this.announce('No se pudo procesar la foto de nuevo');
+          return;
+        }
+        const oldUrl = this.thumbnails[index];
+        if (oldUrl) {
+          URL.revokeObjectURL(oldUrl);
+        }
+        this.thumbnails[index] = URL.createObjectURL(file);
+        this.thumbMeta[index] = null;
+        this.selectedPhotos[index] = file;
+        meta.file = file;
+        delete meta.error;
+        meta.dimension = null;
+        meta.compressionRatio = meta.original.size > 0 ? file.size / meta.original.size : null;
+        this.notifyForm();
+        this.queueDimsLoad(index);
+        this.announce('Foto procesada correctamente');
+      });
+    } catch (err) {
+      this.ngZone.run(() => {
+        if (this.destroyed) {
+          return;
+        }
+        meta.error = err instanceof Error ? err.message : 'Retry failed';
+        this.announce('No se pudo procesar la foto de nuevo');
+      });
+    } finally {
+      this.retryingIndices.delete(index);
+    }
+  }
+
   private isCompressionEnabled(): boolean {
     return this.maxWidth != null || this.maxHeight != null || this.pngCompression != null;
   }
@@ -1211,15 +1362,22 @@ export class PhotoUploaderComponent implements ControlValueAccessor, OnDestroy {
    * Compresses the batch running at most `compressionConcurrency` tasks in parallel.
    * Results are stored by index, so the original order is always preserved no matter
    * which task finishes first. Values below 1 (or non-finite) fall back to 1.
+   *
+   * When `signal` aborts, no new task is started: entries already completed (or
+   * already in flight) keep their result, while the not-yet-started ones stay
+   * `undefined` so the caller can discard them.
    */
-  private async compressImages(files: File[]): Promise<{ file: File; error?: string }[]> {
+  private async compressImages(
+    files: File[],
+    signal?: AbortSignal
+  ): Promise<({ file: File; error?: string } | undefined)[]> {
     const limit = Number.isFinite(this.compressionConcurrency)
       ? Math.max(1, Math.floor(this.compressionConcurrency))
       : 1;
-    const result = new Array<{ file: File; error?: string }>(files.length);
+    const result = new Array<{ file: File; error?: string } | undefined>(files.length);
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
-      while (nextIndex < files.length) {
+      while (nextIndex < files.length && !signal?.aborted) {
         // Single-threaded event loop: read + increment happen atomically.
         const index = nextIndex++;
         result[index] = await this.compressImage(files[index]);

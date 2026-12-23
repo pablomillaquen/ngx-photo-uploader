@@ -23,6 +23,7 @@
 - Concurrent image compression with a configurable limit (`compressionConcurrency`, default 3)
 - Web Worker re-encoding — the UI never freezes with large batches (automatic main-thread fallback)
 - Per-image metadata (`{ file, original, dimension, compressionRatio, error }`) with granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
+- Cancellable processing (`AbortController`) with per-thumbnail retry
 - EXIF orientation correction (rotated phone photos display correctly)
 - Reorder thumbnails — drag & drop on desktop, long-press on touch
 - Responsive thumbnail grid — fluid, square thumbnails that adapt to any screen size
@@ -314,7 +315,7 @@ Notes:
 
 ## Metadata & events
 
-Every photo carries its own metadata, exposed through the `metadata` getter and four granular outputs:
+Every photo carries its own metadata, exposed through the `metadata` getter and five granular outputs:
 
 ```ts
 interface PhotoMeta {
@@ -332,6 +333,7 @@ interface PhotoMeta {
 | `photoRemoved` | `PhotoMeta`    | A photo leaves the list (remove button, `clearPhotos()` or `maxFiles` auto-eviction) |
 | `reordered`    | `{ from, to }` | A photo is moved (drag & drop, touch long-press or arrow keys)                      |
 | `ready`        | `PhotoMeta[]`  | Every current photo has complete metadata (dimensions already read)                 |
+| `cancelled`    | `File[]`       | Processing was cancelled with `cancelProcessing()` — the discarded original files    |
 
 ```html
 <photo-uploader
@@ -339,6 +341,7 @@ interface PhotoMeta {
   (photoRemoved)="onRemoved($event)"
   (reordered)="onReordered($event)"
   (ready)="onReady($event)"
+  (cancelled)="onCancelled($event)"
 />
 ```
 
@@ -357,6 +360,31 @@ Notes:
 - `photoAdded` fires right away, while `dimension` is still `null`; use `ready` when you need the final dimensions.
 - `compressionRatio` compares the final file against the **original** (`1` = unchanged), so it stays meaningful after HEIC conversion and cropping.
 - When a photo cannot be decoded, it is kept as-is and `error` explains what happened — the upload never fails because of it.
+
+## Cancellation & retry
+
+Long batches can be cancelled mid-flight, and photos that failed to process can be retried individually:
+
+- **`isProcessing`** — `true` while a batch is being converted/compressed. A **"Cancelar procesamiento"** button appears automatically in the actions row while it's `true`.
+- **`cancelProcessing()`** — aborts every running batch via `AbortController`. Tasks that had not started yet are **discarded** and emitted through the `cancelled` output with their original files; tasks already in flight run to completion and their results are kept.
+- **`retry(index)`** — re-runs HEIC conversion + compression for the photo at `index` using its **original** file. On success the file, thumbnail and metadata are replaced and `error` is cleared; on failure the error stays in place. A retry button (↻) is rendered on every thumbnail whose metadata carries an `error`.
+
+```html
+<photo-uploader formControlName="photos" [maxWidth]="1024" (cancelled)="onCancelled($event)" />
+```
+
+```ts
+onCancelled(discarded: File[]) {
+  console.log('Cancelled:', discarded.map((f) => f.name)); // originals that were never added
+}
+```
+
+Notes:
+
+- Cancellation never removes photos that were **already added** — only the pending work of the current batch is discarded.
+- `photoAdded` still fires for the photos that completed before the cancellation.
+- While a retry runs, its button is disabled — `isRetrying(index)` reflects it.
+- The retry button carries the failure message as its `title`, so the reason is available on hover and to test automation.
 
 ## Bundled validators
 
@@ -447,6 +475,7 @@ npm test        # runs the unit tests (requires Chrome/Chromium)
 - ✅ Web Worker for heavy re-encoding (non-blocking UI)
 - ✅ Per-image metadata + granular events (`photoAdded`, `photoRemoved`, `reordered`, `ready`)
 - ✅ Per-format quality (`jpgQuality`, `pngCompression` with built-in PNG encoder)
+- ✅ Cancellable processing (`AbortController`) with per-thumbnail retry
 
 **1. Mobile support — highest priority** (an operator using an app from a phone with fingers only)
 
@@ -469,7 +498,6 @@ _Complete — all visual items shipped._
 
 **4. Processing & API**
 
-- Cancellable processing (`AbortController`) with per-thumbnail error state and retry
 - SSR / hydration support verification
 
 **5. Distribution & quality**

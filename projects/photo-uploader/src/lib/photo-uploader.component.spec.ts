@@ -968,6 +968,162 @@ describe('PhotoUploaderComponent', () => {
     });
   });
 
+  describe('cancellation & retry', () => {
+    it('starts idle: isProcessing is false and cancelProcessing is a no-op', () => {
+      const cancelledSpy = jasmine.createSpy('cancelled');
+      component.cancelled.subscribe(cancelledSpy);
+
+      expect(component.isProcessing).toBeFalse();
+      component.cancelProcessing();
+
+      expect(cancelledSpy).not.toHaveBeenCalled();
+    });
+
+    it('is processing while a batch runs and clears the flag afterwards', async () => {
+      component.maxWidth = 50;
+      const png = await makeImageFile(400, 300, 'image/png', 'a.png');
+
+      component.onFilesSelected(selectionEvent([png]));
+      expect(component.isProcessing).toBeTrue();
+
+      await wait(600);
+      expect(component.isProcessing).toBeFalse();
+      expect(component.selectedPhotos.length).toBe(1);
+    });
+
+    it('cancelProcessing keeps the finished photo and discards the pending ones', async () => {
+      component.maxWidth = 50;
+      component.compressionConcurrency = 1;
+      const cancelledSpy = jasmine.createSpy('cancelled');
+      const addedSpy = jasmine.createSpy('photoAdded');
+      component.cancelled.subscribe(cancelledSpy);
+      component.photoAdded.subscribe(addedSpy);
+      const files = await Promise.all([
+        makeImageFile(400, 300, 'image/png', 'one.png'),
+        makeImageFile(400, 300, 'image/png', 'two.png'),
+        makeImageFile(400, 300, 'image/png', 'three.png')
+      ]);
+
+      component.onFilesSelected(selectionEvent(files));
+      // Same tick: only the first task is in flight, the other two are pending.
+      component.cancelProcessing();
+      await wait(800);
+
+      expect(cancelledSpy).toHaveBeenCalledTimes(1);
+      const discarded: File[] = cancelledSpy.calls.mostRecent().args[0];
+      expect(discarded.map((f) => f.name)).toEqual(['two.png', 'three.png']);
+      expect(component.selectedPhotos.map((f) => f.name)).toEqual(['one.png']);
+      expect(addedSpy).toHaveBeenCalledTimes(1);
+      expect(addedSpy.calls.mostRecent().args[0].length).toBe(1);
+      expect(component.isProcessing).toBeFalse();
+    });
+
+    it('cancelling before compression starts discards the whole batch', async () => {
+      component.maxWidth = 50;
+      const cancelledSpy = jasmine.createSpy('cancelled');
+      const addedSpy = jasmine.createSpy('photoAdded');
+      component.cancelled.subscribe(cancelledSpy);
+      component.photoAdded.subscribe(addedSpy);
+      spyOn(component as any, 'heicToJpeg').and.returnValue(
+        new Promise((resolve) => setTimeout(() => resolve(null), 50))
+      );
+      const heic = new File([new Uint8Array(10)], 'photo.heic', { type: 'image/heic' });
+
+      component.onFilesSelected(selectionEvent([heic]));
+      expect(component.isProcessing).toBeTrue();
+      component.cancelProcessing();
+      await wait(200);
+
+      expect(cancelledSpy).toHaveBeenCalledWith([heic]);
+      expect(addedSpy).not.toHaveBeenCalled();
+      expect(component.selectedPhotos.length).toBe(0);
+      expect(component.isProcessing).toBeFalse();
+    });
+
+    it('renders a cancel button while processing that hides once the batch ends', async () => {
+      component.maxWidth = 50;
+      const png = await makeImageFile(400, 300, 'image/png', 'a.png');
+
+      component.onFilesSelected(selectionEvent([png]));
+      fixture.detectChanges();
+      const btn = fixture.nativeElement.querySelector('.cancel-processing') as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+
+      btn.click();
+      await wait(600);
+      fixture.detectChanges();
+      // Nothing was pending (single in-flight task), so nothing was discarded.
+      expect(fixture.nativeElement.querySelector('.cancel-processing')).toBeNull();
+      expect(component.selectedPhotos.length).toBe(1);
+    });
+
+    it('shows a retry button on a failed photo and clears the error on success', async () => {
+      component.maxWidth = 50;
+      const png = await makeImageFile(400, 300, 'image/png', 'ok.png');
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(600);
+      expect(component.metadata[0].error).toBeUndefined();
+
+      // Simulate a processing failure on an otherwise valid photo.
+      (component as any).photoMeta[0].error = 'Image could not be decoded; the original file was kept';
+      fixture.detectChanges();
+      const btn = fixture.nativeElement.querySelector('.thumbnail .retry') as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+      expect(btn.getAttribute('title')).toContain('decoded');
+      expect(btn.getAttribute('aria-label')).toContain('Reintentar');
+
+      const before = component.selectedPhotos[0];
+      btn.click();
+      await wait(600);
+      fixture.detectChanges();
+
+      expect(component.metadata[0].error).toBeUndefined();
+      expect(component.selectedPhotos[0]).not.toBe(before);
+      expect(fixture.nativeElement.querySelector('.retry')).toBeNull();
+    });
+
+    it('keeps the error when retrying a photo that fails again', async () => {
+      component.maxWidth = 50;
+      const bad = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0])], 'bad.png', {
+        type: 'image/png'
+      });
+
+      component.onFilesSelected(selectionEvent([bad]));
+      await wait(500);
+      expect(component.metadata[0].error).toContain('decoded');
+
+      await component.retry(0);
+      await wait(200);
+
+      expect(component.metadata[0].error).toContain('decoded');
+      expect(component.selectedPhotos[0]).toBe(bad);
+      expect(component.isRetrying(0)).toBeFalse();
+    });
+
+    it('ignores retry for invalid indexes, healthy photos and while disabled', async () => {
+      component.retry(0); // nothing selected yet
+      expect(component.isRetrying(0)).toBeFalse();
+
+      component.maxWidth = 50;
+      const png = await makeImageFile(200, 150, 'image/png', 'a.png');
+      component.onFilesSelected(selectionEvent([png]));
+      await wait(500);
+
+      await component.retry(0); // no error → no-op
+      expect(component.isRetrying(0)).toBeFalse();
+      await component.retry(99); // out of range → no-op
+
+      (component as any).photoMeta[0].error = 'boom';
+      component.setDisabledState(true);
+      await component.retry(0); // disabled → no-op
+      expect((component as any).photoMeta[0].error).toBe('boom');
+      component.setDisabledState(false);
+
+      await component.retry(0); // now allowed → succeeds and clears the error
+      expect(component.metadata[0].error).toBeUndefined();
+    });
+  });
+
   describe('paste from clipboard', () => {
     it('adds images pasted from the clipboard', () => {
       const file = imageFile('pasted.png');
